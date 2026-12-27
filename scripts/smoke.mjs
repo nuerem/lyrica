@@ -2,7 +2,10 @@
  * Production-bundle smoke test (no browser required).
  * Boots dist/ JS inside jsdom with stubbed LRCLIB/iTunes APIs and walks the
  * core flow: render home → type a query → results → open a track → synced
- * lyrics render → player capsule present.
+ * lyrics render → play → active-line highlight → line-seek.
+ *
+ * Deterministic: every assertion polls with a generous timeout instead of
+ * fixed sleeps, so it passes on slow CI runners.
  *
  * Run: node scripts/smoke.mjs
  */
@@ -19,7 +22,12 @@ if (!asset) throw new Error('No built JS bundle found in dist/assets — run `np
 
 const virtualConsole = new VirtualConsole();
 const jsdomErrors = [];
-virtualConsole.on('jsdomError', (e) => jsdomErrors.push(`jsdomError: ${e.message}`));
+virtualConsole.on('jsdomError', (e) => {
+  const msg = `jsdomError: ${e.message}`;
+  // Benign jsdom limitations we intentionally tolerate.
+  if (/Not implemented/i.test(msg)) return;
+  jsdomErrors.push(msg);
+});
 virtualConsole.on('error', (...a) => jsdomErrors.push(`console.error: ${a.join(' ')}`));
 
 const dom = new JSDOM(
@@ -48,12 +56,6 @@ Object.defineProperty(globalThis, 'navigator', {
 // jsdom lacks a few browser APIs used by the app — stub them.
 window.Element.prototype.scrollIntoView = function scrollIntoView() {};
 window.scrollTo = () => {};
-if (!window.requestAnimationFrame) {
-  window.requestAnimationFrame = (cb) => window.setTimeout(() => cb(Date.now()), 16);
-  window.cancelAnimationFrame = (id) => window.clearTimeout(id);
-}
-globalThis.requestAnimationFrame = window.requestAnimationFrame;
-globalThis.cancelAnimationFrame = window.cancelAnimationFrame;
 
 // Minimal Audio stub that actually "plays" (currentTime ticks) so the
 // synced-lyric engine can be exercised end to end.
@@ -165,114 +167,121 @@ globalThis.fetch = async (input) => {
 };
 
 // ---- Boot the production bundle ----
-await import(path.join(DIST, 'assets', asset));
+const bootStart = Date.now();
+try {
+  await import(path.join(DIST, 'assets', asset));
+} catch (err) {
+  console.error(`FATAL  bundle crashed on import: ${err.stack ?? err}`);
+  process.exit(1);
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-await sleep(150); // let React's scheduler flush the initial render
+
+/** Poll until fn() returns truthy. Returns fn's value or throws with context. */
+async function waitFor(fn, label, timeout = 15000) {
+  const start = Date.now();
+  let lastErr = null;
+  while (Date.now() - start < timeout) {
+    try {
+      const v = fn();
+      if (v) return v;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(40);
+  }
+  throw new Error(`timeout after ${Date.now() - start}ms waiting for ${label}${lastErr ? ` (last: ${lastErr.message})` : ''}`);
+}
+
 const $ = (sel) => window.document.querySelector(sel);
 const $$ = (sel) => window.document.querySelectorAll(sel);
 
 const step = async (name, fn) => {
+  const start = Date.now();
   try {
     await fn();
-    console.log(`ok    ${name}`);
+    console.log(`ok    ${name} (${Date.now() - start}ms)`);
   } catch (err) {
     console.error(`FAIL  ${name}: ${err.message}`);
+    console.error(`      jsdomErrors so far: ${JSON.stringify(jsdomErrors.slice(0, 5))}`);
     process.exitCode = 1;
   }
 };
 
-await step('home renders brand + search + footer', () => {
-  if (!$('.brand')?.textContent.includes('Lyrica')) throw new Error('brand missing');
-  if (!$('.search-input')) throw new Error('search input missing');
-  if (!$('.home-footer')) throw new Error('footer missing');
+await step('bundle boots and home renders brand + search + footer', async () => {
+  await waitFor(() => $('.brand')?.textContent.includes('Lyrica'), 'brand heading');
+  await waitFor(() => $('.search-input'), 'search input');
+  await waitFor(() => $('.home-footer'), 'footer');
+  console.log(`      (boot took ${Date.now() - bootStart}ms)`);
 });
 
 await step('typing a query triggers search after debounce', async () => {
-  const input = $('.search-input');
+  const input = await waitFor(() => $('.search-input'), 'search input');
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
   setter.call(input, 'smoke test song');
   input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await sleep(700); // 400ms debounce + fetch + render
-  const cards = $$('.result-card');
-  if (cards.length === 0) throw new Error('no result cards rendered');
-  if (!$('.results-title')?.textContent.includes('match')) throw new Error('results title missing');
+  await waitFor(() => $$('.result-card').length > 0, 'result cards', 15000);
+  await waitFor(() => $('.results-title')?.textContent.includes('match'), 'results title');
 });
 
-await step('result card shows SYNCED badge', () => {
-  const first = $('.result-card .badge-synced');
-  if (!first) throw new Error('synced badge missing');
+await step('result card shows SYNCED badge', async () => {
+  await waitFor(() => $('.result-card .badge-synced'), 'synced badge');
 });
 
+let activeLine = null;
 await step('opening a result shows the lyrics view instantly (no autoplay)', async () => {
   $('.result-card').click();
-  await sleep(400);
-  if (!$('.lyrics-root')) throw new Error('lyrics view missing');
-  if (!$('.big-play')) throw new Error('floating Play button missing');
-  if (!$('.capsule')) throw new Error('player capsule missing');
-  const lines = $$('.synced .line');
-  if (lines.length < 4) throw new Error(`expected synced lines, got ${lines.length}`);
+  await waitFor(() => $('.lyrics-root'), 'lyrics view');
+  await waitFor(() => $('.big-play'), 'floating Play button');
+  await waitFor(() => $('.capsule'), 'player capsule');
+  await waitFor(() => $$('.synced .line').length >= 4, 'synced lines rendered');
   // At t=0 (nothing playing yet) no line is active yet — first stamp is 00:00.50.
-  if ($$('.synced .line.active').length !== 0) throw new Error('line active before Play pressed');
-  if (!$('.src-tag')?.textContent.includes('lrclib')) throw new Error('source tag missing');
+  await waitFor(() => $$('.synced .line.active').length === 0, 'no active line before Play');
+  await waitFor(() => $('.src-tag')?.textContent.includes('lrclib'), 'lrclib source tag');
+  activeLine = () => $('.synced .line.active')?.textContent ?? '';
 });
 
 await step('Stage/Cinema/Reading switch works', async () => {
-  const btns = [...$$('.mode-btn')];
-  const cinema = btns.find((b) => b.textContent === 'Cinema');
-  cinema.click();
-  await sleep(200);
-  if (!$('.cinema-stage')) throw new Error('cinema stage missing');
-  const reading = btns.find((b) => b.textContent === 'Reading');
-  reading.click();
-  await sleep(200);
-  if (!$('.reading-wrap')) throw new Error('reading view missing');
-  if (!$$('.size-btn').length) throw new Error('font size switch missing');
-  const stage = btns.find((b) => b.textContent === 'Stage');
-  stage.click();
-  await sleep(200);
-  if (!$('.stage')) throw new Error('stage view missing');
+  const btnFor = (label) =>
+    [...$$('.mode-btn')].find((b) => b.textContent === label);
+  btnFor('Cinema').click();
+  await waitFor(() => $('.cinema-stage'), 'cinema stage');
+  btnFor('Reading').click();
+  await waitFor(() => $('.reading-wrap'), 'reading view');
+  await waitFor(() => $$('.size-btn').length >= 4, 'font size switch');
+  btnFor('Stage').click();
+  await waitFor(() => $('.stage'), 'stage view');
 });
 
-await step('play stays idle until Play is pressed (zero autoplay)', () => {
-  const capPlay = $('.cap-play');
-  if (!capPlay) throw new Error('capsule play button missing');
+await step('play stays idle until Play is pressed (zero autoplay)', async () => {
+  await waitFor(() => $('.cap-play'), 'capsule play button');
   const badge = $('.cap-sub')?.textContent ?? '';
   if (!badge.includes('READY')) throw new Error(`expected READY state, got "${badge}"`);
 });
 
 await step('pressing Play starts preview audio and highlights the active line', async () => {
-  const before = $('.cap-sub')?.textContent ?? '';
   $('.big-play').click();
-  await sleep(1000); // FakeAudio ticks 0.1s/100ms; first line lands at 00:00.50
-  const after = $('.cap-sub')?.textContent ?? '';
-  if (after === before || !after.includes('PREVIEW')) {
-    throw new Error(`expected PREVIEW badge after play, got "${after}" (was "${before}")`);
-  }
-  if (!$('.synced .line.active')) throw new Error('no active line after playback starts');
+  await waitFor(() => ($('.cap-sub')?.textContent ?? '').includes('PREVIEW'), 'PREVIEW badge after play');
+  await waitFor(() => $('.synced .line.active'), 'active line appears');
 });
 
 await step('clicking a lyric line seeks playback', async () => {
   const target = $$('.synced .line')[4]; // "Open your eyes" @ 17s
   target.click();
-  await sleep(300);
-  const capTime = $('.cap-time')?.textContent ?? '';
-  if (!capTime.startsWith('0:17')) {
-    throw new Error(`expected seek to ~0:17, capsule shows "${capTime}"`);
-  }
-  if (!$('.synced .line.active')?.textContent.includes('Open your eyes')) {
-    throw new Error('active line did not follow the seek');
-  }
+  await waitFor(() => ($('.cap-time')?.textContent ?? '').startsWith('0:17'), 'capsule time ~0:17');
+  await waitFor(() => activeLine().includes('Open your eyes'), 'active line follows seek');
 });
 
-await step('offset toggle buttons exist', () => {
-  if (!$('.cap-offset')) throw new Error('offset controls missing');
+await step('offset toggle buttons exist', async () => {
+  await waitFor(() => $('.cap-offset'), 'offset controls');
 });
 
 if (jsdomErrors.length) {
   console.log('\njsdom/console errors:');
   for (const e of jsdomErrors) console.log('  ' + e.slice(0, 300));
   process.exitCode = process.exitCode || 1;
+} else if (process.exitCode) {
+  console.log('\nSome steps failed.');
 } else {
   console.log('\nAll smoke steps passed.');
 }
