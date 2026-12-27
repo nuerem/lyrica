@@ -1,0 +1,26 @@
+{
+  "name": "lyrica",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Lyrica — a lyrics-first, TV-ready lyrics player. Synced sing-along from LRCLIB, artwork & previews from iTunes. Zero autoplay, ever.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^31.3.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}
